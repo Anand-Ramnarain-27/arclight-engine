@@ -9,6 +9,10 @@ add_library(ArclightEngine STATIC
     Source/Core/Assert.cpp
     Source/Core/Log.h
     Source/Core/Log.cpp
+    Source/Core/Profiler.h
+    Source/Core/Profiler.cpp
+    Source/Core/JobSystem.h
+    Source/Core/JobSystem.cpp
     Source/Core/Time.h
     Source/Core/Time.cpp
     Source/Math/Math.h
@@ -47,6 +51,8 @@ add_library(ArclightEngine STATIC
     Source/RHI/ShaderUtils.h
     Source/RHI/ShaderUtils.cpp
     Source/RHI/DeferredRelease.h
+    Source/RHI/GpuTiming.h
+    Source/RHI/GpuTiming.cpp
     Source/RHI/BufferUtils.h
     Source/RHI/BufferUtils.cpp
     Source/RHI/UploadRing.h
@@ -81,6 +87,8 @@ add_library(ArclightEngine STATIC
     Source/Renderer/Skybox.cpp
     Source/Renderer/RenderList.h
     Source/Renderer/RenderList.cpp
+    Source/Renderer/RenderThread.h
+    Source/Renderer/RenderThread.cpp
     Source/Renderer/MeshRenderer.h
     Source/Renderer/MeshRenderer.cpp
     Source/Renderer/ShaderLibrary.h
@@ -100,6 +108,8 @@ add_library(ArclightEngine STATIC
     Source/Renderer/TextureLoader.cpp
     Source/Renderer/ToneMapper.h
     Source/Renderer/ToneMapper.cpp
+    Source/Renderer/AutoExposure.h
+    Source/Renderer/AutoExposure.cpp
     Source/Renderer/Lighting.h
     Source/Renderer/Brdf.h
     Source/Renderer/Lighting.cpp
@@ -192,6 +202,14 @@ target_compile_definitions(ArclightEngine PUBLIC ARCLIGHT_VERSION="${PROJECT_VER
 # leak to engine users through the engine.
 target_link_libraries(ArclightEngine PRIVATE SDL3::SDL3-static imgui stb_image tinygltf meshoptimizer mikktspace bc7enc)
 
+# Only engine .cpp files include Tracy's header; Core/Profiler.h is the engine's interface to it.
+if(ARCLIGHT_TRACY)
+    target_link_libraries(ArclightEngine PRIVATE TracyClient)
+    target_compile_definitions(ArclightEngine PRIVATE ARC_TRACY=1)
+else()
+    target_compile_definitions(ArclightEngine PRIVATE ARC_TRACY=0)
+endif()
+
 arclight_set_warnings(ArclightEngine)
 
 arclight_compile_shader(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/Shaders/Textured.hlsl VERTEX VSMain PIXEL PSMain)
@@ -207,6 +225,9 @@ arclight_compile_shader(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/Shaders/IblFromCube.h
 arclight_compile_shader(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/Shaders/IblIrradiance.hlsl VERTEX VSMain PIXEL PSMain)
 arclight_compile_shader(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/Shaders/IblPrefilter.hlsl VERTEX VSMain PIXEL PSMain)
 arclight_compile_shader(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/Shaders/IblBrdfLut.hlsl VERTEX VSMain PIXEL PSMain)
+arclight_compile_shader(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/Shaders/LuminanceHistogram.hlsl COMPUTE CSMain)
+arclight_compile_shader(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/Shaders/ExposureAverage.hlsl COMPUTE CSMain)
+arclight_compile_shader(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/Shaders/ComputeSelfTest.hlsl COMPUTE CSMain)
 
 get_target_property(engine_sources ArclightEngine SOURCES)
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR}/Source FILES ${engine_sources})

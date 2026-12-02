@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Application/Module.h"
+#include "Core/JobSystem.h"
+#include "Core/Log.h"
 #include "Core/Time.h"
 #include "Platform/FileDialog.h"
 #include "Platform/Input.h"
@@ -28,6 +30,13 @@ namespace arc
 
         /// 0 means unlimited (or paced by vsync).
         uint32_t maxFrameRate = 0;
+
+        /// Threads in the job system besides the main thread. 0 means one per hardware thread but one.
+        uint32_t workerThreads = 0;
+
+        /// Records and submits each frame on a render thread while the main thread updates the next.
+        /// Can be switched at run time with Renderer::setRenderThreadEnabled().
+        bool renderThread = true;
 
         /// Name the per-user folder that is mounted as user://, for example
         /// %APPDATA%/<organization>/<name>/ on Windows and ~/Library/Application Support/<organization>/<name>/ on macOS.
@@ -80,6 +89,9 @@ namespace arc
         /// Valid only while run() is executing.
         [[nodiscard]] Renderer& renderer() { return *m_renderer; }
 
+        /// The active job system (see activeJobSystem()) while run() is executing.
+        [[nodiscard]] JobSystem& jobs() { return *m_jobs; }
+
         [[nodiscard]] VirtualFileSystem& fileSystem() { return m_fileSystem; }
         [[nodiscard]] const VirtualFileSystem& fileSystem() const { return m_fileSystem; }
 
@@ -106,11 +118,14 @@ namespace arc
         void mountDefaultFolders();
         void pumpEvents();
         void runFrame(Clock::duration realDelta);
+        /// Where frames are recorded: on the render thread, or the main thread without one.
+        void renderFrame();
         void waitForFrameBudget(Clock::time_point frameStart) const;
 
         ApplicationDesc m_desc;
         VirtualFileSystem m_fileSystem;
         FileDialogs m_fileDialogs;
+        std::unique_ptr<JobSystem> m_jobs;
         std::unique_ptr<Window> m_window;
         std::unique_ptr<Renderer> m_renderer;
         std::vector<std::unique_ptr<Module>> m_modules;
@@ -125,6 +140,7 @@ namespace arc
         // Count of modules whose init() succeeded; only these are shut down.
         size_t m_initializedModules = 0;
 
+        log::SinkId m_profilerLogSink = 0;   // Sends log messages to Tracy.
         bool m_platformInitialized = false;
         bool m_quitRequested = false;
         bool m_minimized = false;

@@ -10,6 +10,7 @@
 
 #include <filesystem>
 #include <system_error>
+#include <utility>
 
 namespace arc::rhi::d3d12
 {
@@ -63,10 +64,8 @@ namespace arc::rhi::d3d12
         if (m_device)
             waitIdle();
         m_uploadRing.reset();
+        m_timestampReadback.reset();
         m_deferredRelease.releaseAll();
-
-        if (m_fenceEvent)
-            CloseHandle(m_fenceEvent);
 
         if (m_messageCallbackCookie != 0)
         {
@@ -78,6 +77,7 @@ namespace arc::rhi::d3d12
         m_commandList.release();
         m_immediateList.release();
         m_immediateAllocator.Reset();
+        m_timestampHeap.Reset();
         m_rootSignature.Reset();
         m_shaderVisibleSamplerHeap.release();
         m_shaderVisibleSrvHeap.release();
@@ -144,6 +144,14 @@ namespace arc::rhi::d3d12
         if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture, sizeof(architecture))))
             m_adapterInfo.unifiedMemory = architecture.UMA == TRUE;
 
+        D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1{};
+        if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1, sizeof(options1))) &&
+            options1.WaveOps)
+        {
+            m_adapterInfo.waveLaneCountMin = options1.WaveLaneCountMin;
+            m_adapterInfo.waveLaneCountMax = options1.WaveLaneCountMax;
+        }
+
         if (m_debugLayer)
             configureInfoQueue();
 
@@ -158,13 +166,6 @@ namespace arc::rhi::d3d12
         if (!succeeded(m_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_fence)), "CreateFence"))
             return false;
         setDebugName(m_fence.Get(), "Frame Fence");
-
-        m_fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!m_fenceEvent)
-        {
-            ARC_LOG_ERROR("CreateEvent failed for the frame fence");
-            return false;
-        }
 
         for (uint32_t i = 0; i < kMaxFramesInFlight; ++i)
         {
@@ -184,6 +185,8 @@ namespace arc::rhi::d3d12
         if (!m_uploadRing->init(*this, 2 * 1024 * 1024, "Upload Ring"))
             return false;
 
+        createTimestampQueries();
+
         if (!succeeded(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&m_immediateAllocator)),
                        "CreateCommandAllocator"))
             return false;
@@ -191,6 +194,66 @@ namespace arc::rhi::d3d12
 
         return m_commandList.init(*this, m_frames[0].allocator.Get(), "Frame Command List") &&
                m_immediateList.init(*this, m_immediateAllocator.Get(), "Immediate Command List");
+    }
+
+    void D3D12Device::createTimestampQueries()
+    {
+        GpuTimingRecorder& timing = gpuTimingRecorder();
+        if (FAILED(m_queue->GetTimestampFrequency(&m_timestampFrequency)) || m_timestampFrequency == 0)
+        {
+            ARC_LOG_WARN("The direct queue reports no timestamp frequency; GPU timing is off");
+            timing.init(Backend::D3D12, false, 0);
+            return;
+        }
+
+        const uint32_t count = kMaxFramesInFlight * GpuTimingRecorder::kTimestampsPerFrame;
+        D3D12_QUERY_HEAP_DESC heapDesc{};
+        heapDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        heapDesc.Count = count;
+        if (!succeeded(m_device->CreateQueryHeap(&heapDesc, IID_PPV_ARGS(&m_timestampHeap)), "CreateQueryHeap"))
+        {
+            timing.init(Backend::D3D12, false, 0);
+            return;
+        }
+        setDebugName(m_timestampHeap.Get(), "GPU Timestamps");
+
+        m_timestampReadback = createBuffer({
+            .size = count * sizeof(uint64_t),
+            .memory = MemoryType::Readback,
+            .debugName = "GPU Timestamp Readback",
+        });
+        if (!m_timestampReadback)
+        {
+            m_timestampHeap.Reset();
+            timing.init(Backend::D3D12, false, 0);
+            return;
+        }
+        timing.init(Backend::D3D12, true, gpuClockNs());
+    }
+
+    int64_t D3D12Device::gpuClockNs() const
+    {
+        UINT64 gpuTicks = 0;
+        UINT64 cpuTicks = 0;
+        if (FAILED(m_queue->GetClockCalibration(&gpuTicks, &cpuTicks)))
+            return 0;
+        return ticksToNanoseconds(gpuTicks, m_timestampFrequency);
+    }
+
+    void D3D12Device::resolveTimestamps()
+    {
+        const uint32_t slot = frameSlot();
+        const uint32_t passes = std::exchange(m_timedPasses[slot], 0u);
+        if (passes == 0)
+            return;
+
+        // The frame's fence has passed, so ResolveQueryData has written this part of the buffer.
+        const auto* ticks = static_cast<const uint64_t*>(m_timestampReadback->mappedData()) +
+                            slot * GpuTimingRecorder::kTimestampsPerFrame;
+        m_timestampsNs.resize(passes * 2);
+        for (uint32_t i = 0; i < passes * 2; ++i)
+            m_timestampsNs[i] = ticks[i] != 0 ? ticksToNanoseconds(ticks[i], m_timestampFrequency) : 0;
+        gpuTimingRecorder().resolve(slot, m_timestampsNs);
     }
 
     void D3D12Device::loadPixCapturer()
@@ -392,6 +455,8 @@ namespace arc::rhi::d3d12
         resourceDesc.SampleDesc.Count = 1;
         // Required for buffers.
         resourceDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (hasFlag(desc.usage, BufferUsage::Storage))
+            resourceDesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
         // A committed resource gets its own implicit heap. Simple, at the cost of a 64 KB
         // minimum allocation per buffer; suballocating from shared heaps comes later.
@@ -429,7 +494,27 @@ namespace arc::rhi::d3d12
             m_device->CreateShaderResourceView(resource.Get(), &view, srv.cpu);
         }
 
-        return std::make_unique<D3D12Buffer>(*this, std::move(resource), desc, mapped, trackedState, srv);
+        D3D12Descriptor uav;
+        if (hasFlag(desc.usage, BufferUsage::Storage))
+        {
+            uav = m_cpuSrvHeap.allocate();
+            if (!uav.valid())
+            {
+                m_cpuSrvHeap.free(srv);
+                return nullptr;
+            }
+            D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+            view.Format = DXGI_FORMAT_UNKNOWN;
+            view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            view.Buffer.FirstElement = 0;
+            view.Buffer.NumElements = static_cast<UINT>(desc.size / desc.stride);
+            view.Buffer.StructureByteStride = desc.stride;
+            m_device->CreateUnorderedAccessView(resource.Get(), nullptr, &view, uav.cpu);
+        }
+
+        auto buffer = std::make_unique<D3D12Buffer>(*this, std::move(resource), desc, mapped, trackedState, srv);
+        buffer->setUav(uav);
+        return buffer;
     }
 
     std::unique_ptr<Texture> D3D12Device::createTextureImpl(const TextureDesc& desc)
@@ -451,6 +536,8 @@ namespace arc::rhi::d3d12
         // driver keep it compressed.
         if (hasFlag(desc.usage, TextureUsage::DepthStencil))
             resourceDesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        if (hasFlag(desc.usage, TextureUsage::Storage))
+            resourceDesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -533,7 +620,31 @@ namespace arc::rhi::d3d12
             m_device->CreateDepthStencilView(resource.Get(), nullptr, dsv.cpu);
         }
 
-        return std::make_unique<D3D12Texture>(*this, std::move(resource), desc, srv, std::move(rtvs), dsv);
+        // One unordered-access view per mip level: a view writes exactly one level.
+        std::vector<D3D12Descriptor> uavs;
+        if (hasFlag(desc.usage, TextureUsage::Storage))
+        {
+            for (uint32_t mip = 0; mip < desc.mipLevels; ++mip)
+            {
+                const D3D12Descriptor view = m_cpuSrvHeap.allocate();
+                if (!view.valid())
+                    break;
+                D3D12_UNORDERED_ACCESS_VIEW_DESC viewDesc{};
+                viewDesc.Format = resourceDesc.Format;
+                viewDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                viewDesc.Texture2D.MipSlice = mip;
+                m_device->CreateUnorderedAccessView(resource.Get(), nullptr, &viewDesc, view.cpu);
+                uavs.push_back(view);
+            }
+        }
+        const bool uavsComplete = uavs.size() == (hasFlag(desc.usage, TextureUsage::Storage) ? desc.mipLevels : 0u);
+
+        auto texture = std::make_unique<D3D12Texture>(*this, std::move(resource), desc, srv, std::move(rtvs), dsv);
+        // The texture frees whatever views it was given, so a partial set is handed over before failing.
+        texture->setUavs(std::move(uavs));
+        if (!uavsComplete)
+            return nullptr;
+        return texture;
     }
 
     std::unique_ptr<Sampler> D3D12Device::createSamplerImpl(const SamplerDesc& desc)
@@ -623,9 +734,16 @@ namespace arc::rhi::d3d12
     bool D3D12Device::createDefaultDescriptors()
     {
         m_nullSrv = m_cpuSrvHeap.allocate();
+        m_nullUav = m_cpuSrvHeap.allocate();
         m_defaultSampler = m_cpuSamplerHeap.allocate();
-        if (!m_nullSrv.valid() || !m_defaultSampler.valid())
+        if (!m_nullSrv.valid() || !m_nullUav.valid() || !m_defaultSampler.valid())
             return false;
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+        uavDesc.Format = DXGI_FORMAT_R32_UINT;
+        uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        uavDesc.Buffer.NumElements = 1;
+        m_device->CreateUnorderedAccessView(nullptr, nullptr, &uavDesc, m_nullUav.cpu);
 
         // A null resource with a full description is a valid SRV that reads as zero.
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
@@ -652,10 +770,14 @@ namespace arc::rhi::d3d12
         // A root signature is the function signature of a pipeline: which constants, buffers and
         // descriptor tables its shaders read, and in which root slots. This one gives every shader
         // the same slots: a table of kMaxTextureSlots SRVs (t0..), one of kMaxSamplerSlots samplers
-        // (s0..) and a root CBV per constant slot (b0..), all visible to every stage.
+        // (s0..), one of kMaxStorageSlots UAVs (u0..) and a root CBV per constant slot (b0..), all
+        // visible to every stage. Graphics and compute pipelines share it; each list has a separate
+        // graphics and compute binding of it.
         const D3D12_DESCRIPTOR_RANGE textureRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kMaxTextureSlots, 0, 0,
                                                   D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
         const D3D12_DESCRIPTOR_RANGE samplerRange{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, kMaxSamplerSlots, 0, 0,
+                                                  D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+        const D3D12_DESCRIPTOR_RANGE storageRange{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, kMaxStorageSlots, 0, 0,
                                                   D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
 
         std::array<D3D12_ROOT_PARAMETER, kRootParameterCount> parameters{};
@@ -665,6 +787,9 @@ namespace arc::rhi::d3d12
         parameters[kRootSamplerTable].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         parameters[kRootSamplerTable].DescriptorTable = {1, &samplerRange};
         parameters[kRootSamplerTable].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        parameters[kRootStorageTable].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameters[kRootStorageTable].DescriptorTable = {1, &storageRange};
+        parameters[kRootStorageTable].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         for (uint32_t slot = 0; slot < kMaxConstantSlots; ++slot)
         {
             D3D12_ROOT_PARAMETER& parameter = parameters[kRootFirstConstants + slot];
@@ -766,7 +891,24 @@ namespace arc::rhi::d3d12
         return std::make_unique<D3D12Pipeline>(*this, desc, std::move(state), m_rootSignature.Get());
     }
 
-    void D3D12Device::submitImmediate(const std::function<void(CommandList&)>& record)
+    std::unique_ptr<ComputePipeline> D3D12Device::createComputePipeline(const ComputePipelineDesc& desc)
+    {
+        ARC_ASSERT(desc.computeShader && desc.computeShader->stage() == ShaderStage::Compute);
+        ARC_ASSERT(desc.threadGroupSize.count() > 0 && desc.threadGroupSize.count() <= 1024,
+                   "Compute pipeline '{}' has {} threads a group", desc.debugName, desc.threadGroupSize.count());
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+        pso.pRootSignature = m_rootSignature.Get();
+        pso.CS = static_cast<const D3D12Shader*>(desc.computeShader)->bytecode();
+
+        ComPtr<ID3D12PipelineState> state;
+        if (!succeeded(m_device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&state)), "CreateComputePipelineState"))
+            return nullptr;
+        setDebugName(state.Get(), desc.debugName);
+        return std::make_unique<D3D12ComputePipeline>(*this, desc, std::move(state), m_rootSignature.Get());
+    }
+
+    void D3D12Device::submitImmediateImpl(const std::function<void(CommandList&)>& record)
     {
         // The previous immediate submission was waited for, so its transient descriptors are free.
         constexpr uint32_t kImmediateRegion = UploadRing::kImmediateRegion;
@@ -785,7 +927,7 @@ namespace arc::rhi::d3d12
         }
         m_immediateList.decayBufferStates();
         waitForFence(signal());
-        m_deferredRelease.release(m_fence->GetCompletedValue());
+        releaseCompleted();
     }
 
     std::unique_ptr<Swapchain> D3D12Device::createSwapchain(Window& window, const SwapchainDesc& desc)
@@ -801,15 +943,25 @@ namespace arc::rhi::d3d12
         // The allocator's memory is still referenced by the GPU until that frame's fence passes.
         FrameContext& frame = m_frames[frameSlot()];
         waitForFence(frame.fenceValue);
-        m_deferredRelease.release(m_fence->GetCompletedValue());
-        m_frameOpen = true;
+        {
+            const std::scoped_lock lock(m_lifetimeMutex);
+            m_deferredRelease.release(m_fence->GetCompletedValue());
+            m_frameOpen = true;
+        }
+
+        resolveTimestamps();
+        GpuTimingRecorder& timing = gpuTimingRecorder();
+        if (timing.startTracySession())
+            timing.syncClock(gpuClockNs());
+        timing.beginFrame(frameSlot(), frameNumber());
 
         m_shaderVisibleSrvHeap.resetTransient(frameSlot());
         m_shaderVisibleSamplerHeap.resetTransient(frameSlot());
         m_uploadRing->reset(frameSlot());
 
         ARC_VERIFY(SUCCEEDED(frame.allocator->Reset()));
-        m_commandList.begin(frame.allocator.Get(), frameSlot());
+        m_commandList.begin(frame.allocator.Get(), frameSlot(), &timing, m_timestampHeap.Get(),
+                            frameSlot() * GpuTimingRecorder::kTimestampsPerFrame);
         return m_commandList;
     }
 
@@ -819,6 +971,17 @@ namespace arc::rhi::d3d12
 
         if (D3D12Texture* backbuffer = d3dSwapchain.acquiredBackbuffer())
             m_commandList.barrier(*backbuffer, ResourceState::Present);
+
+        const uint32_t timedPasses = gpuTimingRecorder().endFrame();
+        m_timedPasses[frameSlot()] = timedPasses;
+        if (timedPasses > 0)
+        {
+            const uint32_t first = frameSlot() * GpuTimingRecorder::kTimestampsPerFrame;
+            m_commandList.native()->ResolveQueryData(m_timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first,
+                                                     timedPasses * 2,
+                                                     static_cast<D3D12Buffer&>(*m_timestampReadback).resource(),
+                                                     first * sizeof(uint64_t));
+        }
 
         if (m_commandList.close())
         {
@@ -831,8 +994,11 @@ namespace arc::rhi::d3d12
             reportDeviceRemoved();
 
         m_frames[frameSlot()].fenceValue = signal();
-        m_deferredRelease.stampOpenFrame(m_frames[frameSlot()].fenceValue);
-        m_frameOpen = false;
+        {
+            const std::scoped_lock lock(m_lifetimeMutex);
+            m_deferredRelease.stampOpenFrame(m_frames[frameSlot()].fenceValue);
+            m_frameOpen = false;
+        }
         advanceFrame();
     }
 
@@ -842,13 +1008,26 @@ namespace arc::rhi::d3d12
             return;
         waitForFence(signal());
         // Objects retired during an open frame stay queued: that frame has not been submitted.
+        releaseCompleted();
+    }
+
+    void D3D12Device::releaseCompleted()
+    {
+        const std::scoped_lock lock(m_lifetimeMutex);
         m_deferredRelease.release(m_fence->GetCompletedValue());
+    }
+
+    uint32_t D3D12Device::awaitingReleaseCount() const
+    {
+        const std::scoped_lock lock(m_lifetimeMutex);
+        return static_cast<uint32_t>(m_deferredRelease.size());
     }
 
     void D3D12Device::retire(ComPtr<ID3D12Pageable> object)
     {
         if (!object)
             return;
+        const std::scoped_lock lock(m_lifetimeMutex);
         if (m_frameOpen)
             m_deferredRelease.retireAfterOpenFrame(std::move(object));
         else if (m_fence && m_fence->GetCompletedValue() < m_lastSignalledValue)
@@ -859,6 +1038,8 @@ namespace arc::rhi::d3d12
 
     uint64_t D3D12Device::signal()
     {
+        // Held across the Signal call too, so values reach the queue in the order they were taken.
+        const std::scoped_lock lock(m_lifetimeMutex);
         const uint64_t value = ++m_lastSignalledValue;
         ARC_VERIFY(SUCCEEDED(m_queue->Signal(m_fence.Get(), value)));
         return value;
@@ -869,8 +1050,9 @@ namespace arc::rhi::d3d12
         if (m_fence->GetCompletedValue() >= value)
             return;
 
-        ARC_VERIFY(SUCCEEDED(m_fence->SetEventOnCompletion(value, m_fenceEvent)));
-        WaitForSingleObject(m_fenceEvent, INFINITE);
+        // A null event makes the call block until the value is reached. Unlike a shared event, that
+        // is safe when the render thread and an immediate submission wait at the same time.
+        ARC_VERIFY(SUCCEEDED(m_fence->SetEventOnCompletion(value, nullptr)));
     }
 
     void D3D12Device::reportDeviceRemoved() const

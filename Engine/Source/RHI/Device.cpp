@@ -148,6 +148,7 @@ namespace arc::rhi
             case ResourceState::RenderTarget:   return "RenderTarget";
             case ResourceState::DepthWrite:     return "DepthWrite";
             case ResourceState::Present:        return "Present";
+            case ResourceState::UnorderedAccess: return "UnorderedAccess";
         }
         return "Unknown";
     }
@@ -158,6 +159,7 @@ namespace arc::rhi
         {
             case ShaderStage::Vertex: return "vertex";
             case ShaderStage::Pixel:  return "pixel";
+            case ShaderStage::Compute: return "compute";
         }
         return "unknown";
     }
@@ -174,6 +176,14 @@ namespace arc::rhi
                            "Structured buffer '{}': stride {} must be a non-zero multiple of 4 that divides the size {}",
                            desc.debugName, desc.stride, desc.size);
                 ARC_ASSERT(desc.memory != MemoryType::Readback, "Structured buffer '{}' cannot be in readback memory",
+                           desc.debugName);
+            }
+            if (hasFlag(desc.usage, BufferUsage::Storage))
+            {
+                ARC_ASSERT(desc.stride > 0 && desc.stride % 4 == 0 && desc.size % desc.stride == 0,
+                           "Storage buffer '{}': stride {} must be a non-zero multiple of 4 that divides the size {}",
+                           desc.debugName, desc.stride, desc.size);
+                ARC_ASSERT(desc.memory == MemoryType::GpuOnly, "Storage buffer '{}' must be in GPU-only memory",
                            desc.debugName);
             }
         }
@@ -200,6 +210,10 @@ namespace arc::rhi
                        "Texture '{}': DepthStencil usage and a depth format go together", desc.debugName);
             ARC_ASSERT(!depthUsage || (desc.usage == TextureUsage::DepthStencil && desc.mipLevels == 1),
                        "Texture '{}': a depth target has a single mip level and no other usage", desc.debugName);
+            ARC_ASSERT(!hasFlag(desc.usage, TextureUsage::Storage) ||
+                           (desc.type == TextureType::Texture2D && !isBlockCompressed(desc.format) &&
+                            !isSrgbFormat(desc.format) && !isDepthFormat(desc.format)),
+                       "Storage texture '{}' must be 2D, uncompressed, not sRGB and not depth", desc.debugName);
         }
 
         void validateSamplerDesc(const SamplerDesc& desc)
@@ -237,6 +251,7 @@ namespace arc::rhi
         if (buffer)
         {
             buffer->m_owner = this;
+            const std::scoped_lock lock(m_registryMutex);
             buffer->m_handle = m_buffers.insert(buffer.get());
         }
         return buffer;
@@ -249,6 +264,7 @@ namespace arc::rhi
         if (texture)
         {
             texture->m_owner = this;
+            const std::scoped_lock lock(m_registryMutex);
             texture->m_handle = m_textures.insert(texture.get());
         }
         return texture;
@@ -261,6 +277,7 @@ namespace arc::rhi
         if (sampler)
         {
             sampler->m_owner = this;
+            const std::scoped_lock lock(m_registryMutex);
             sampler->m_handle = m_samplers.insert(sampler.get());
         }
         return sampler;
@@ -268,45 +285,68 @@ namespace arc::rhi
 
     Buffer* Device::find(BufferHandle handle) const
     {
+        const std::scoped_lock lock(m_registryMutex);
         Buffer* const* buffer = m_buffers.get(handle);
         return buffer ? *buffer : nullptr;
     }
 
     Texture* Device::find(TextureHandle handle) const
     {
+        const std::scoped_lock lock(m_registryMutex);
         Texture* const* texture = m_textures.get(handle);
         return texture ? *texture : nullptr;
     }
 
     Sampler* Device::find(SamplerHandle handle) const
     {
+        const std::scoped_lock lock(m_registryMutex);
         Sampler* const* sampler = m_samplers.get(handle);
         return sampler ? *sampler : nullptr;
     }
 
     Device::ResourceCounts Device::resourceCounts() const
     {
-        return {m_buffers.size(), m_textures.size(), m_samplers.size(), awaitingReleaseCount()};
+        ResourceCounts counts;
+        {
+            const std::scoped_lock lock(m_registryMutex);
+            counts = {m_buffers.size(), m_textures.size(), m_samplers.size()};
+        }
+        counts.awaitingRelease = awaitingReleaseCount();
+        return counts;
+    }
+
+    void Device::submitImmediate(const std::function<void(CommandList&)>& record)
+    {
+        if (m_beforeImmediateSubmit)
+            m_beforeImmediateSubmit();
+        const std::scoped_lock lock(m_immediateMutex);
+        submitImmediateImpl(record);
     }
 
     // Each resource removes itself from its device's registry. The backend's destructor has
     // already run by now and has handed the GPU object to the deferred release queue if needed.
     Buffer::~Buffer()
     {
-        if (m_owner)
-            m_owner->m_buffers.remove(m_handle);
+        if (!m_owner)
+            return;
+        const std::scoped_lock lock(m_owner->m_registryMutex);
+        m_owner->m_buffers.remove(m_handle);
     }
 
     Texture::~Texture()
     {
-        if (m_owner)
-            m_owner->m_textures.remove(m_handle);
+        if (!m_owner)
+            return;
+        const std::scoped_lock lock(m_owner->m_registryMutex);
+        m_owner->m_textures.remove(m_handle);
     }
 
     Sampler::~Sampler()
     {
-        if (m_owner)
-            m_owner->m_samplers.remove(m_handle);
+        if (!m_owner)
+            return;
+        const std::scoped_lock lock(m_owner->m_registryMutex);
+        m_owner->m_samplers.remove(m_handle);
     }
 
     std::unique_ptr<Device> Device::create(const DeviceDesc& desc)

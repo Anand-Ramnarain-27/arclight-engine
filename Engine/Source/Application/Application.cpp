@@ -2,6 +2,7 @@
 
 #include "Core/Assert.h"
 #include "Core/Log.h"
+#include "Core/Profiler.h"
 
 #include <SDL3/SDL.h>
 
@@ -9,6 +10,12 @@
 
 namespace arc
 {
+    namespace
+    {
+        // Tracy tells frame sets apart by the name's address, so it is the same pointer every frame.
+        constexpr const char* kRenderFrameName = "Render";
+    }
+
     Application::Application(ApplicationDesc desc)
         : m_desc(std::move(desc))
     {
@@ -38,13 +45,19 @@ namespace arc
 
         while (!m_quitRequested)
         {
+            // Outside every zone: a frame in the profiler runs from here to here.
+            profiler::frameMark();
+
             if (!m_minimized)
                 m_renderer->waitUntilReady();
 
             const Clock::time_point frameStart = Clock::now();
 
             m_input.beginFrame();
-            pumpEvents();
+            {
+                ARC_PROFILE_SCOPE("Events");
+                pumpEvents();
+            }
 
             if (m_minimized)
             {
@@ -75,18 +88,69 @@ namespace arc
         m_frameTime = m_gameClock.tick(realDelta);
         m_frameStats.addFrame(m_frameTime.realDelta * 1000.0f);
 
-        for (auto& module : m_modules) module->update(m_frameTime);
-        for (auto& module : m_modules) module->preRender();
+        {
+            ARC_PROFILE_SCOPE("Update");
+            for (auto& module : m_modules)
+            {
+                ARC_PROFILE_SCOPE_NAMED("Module update", module->name());
+                module->update(m_frameTime);
+            }
+        }
+        {
+            ARC_PROFILE_SCOPE("Pre-render");
+            for (auto& module : m_modules)
+            {
+                ARC_PROFILE_SCOPE_NAMED("Module pre-render", module->name());
+                module->preRender();
+            }
+        }
 
-        // render() and postRender() run even when no frame could begin, so modules with
-        // per-frame bookkeeping (ImGui must end every frame it starts) stay balanced.
-        const bool frameActive = m_renderer->beginFrame();
-        for (auto& module : m_modules) module->render();
-        if (frameActive)
+        {
+            ARC_PROFILE_SCOPE("Extract");
+            for (auto& module : m_modules)
+            {
+                ARC_PROFILE_SCOPE_NAMED("Module extract", module->name());
+                module->extract();
+            }
+        }
+
+        m_renderer->waitForRenderThread();
+        {
+            ARC_PROFILE_SCOPE("Sync render");
+            m_renderer->syncRender();
+            for (auto& module : m_modules)
+            {
+                ARC_PROFILE_SCOPE_NAMED("Module sync", module->name());
+                module->syncRender();
+            }
+        }
+        m_renderer->submitFrame([this] { renderFrame(); });
+    }
+
+    void Application::renderFrame()
+    {
+        if (!m_renderer->beginFrame())
+            return;
+        {
+            ARC_PROFILE_SCOPE("Render");
+            for (auto& module : m_modules)
+            {
+                ARC_PROFILE_SCOPE_NAMED("Module render", module->name());
+                module->render();
+            }
             m_renderer->finishScene();
-        for (auto& module : m_modules) module->postRender();
-        if (frameActive)
-            m_renderer->endFrame();
+        }
+        {
+            ARC_PROFILE_SCOPE("Post-render");
+            for (auto& module : m_modules)
+            {
+                ARC_PROFILE_SCOPE_NAMED("Module post-render", module->name());
+                module->postRender();
+            }
+        }
+        m_renderer->endFrame();
+        if (m_renderer->renderThreadRunning())
+            profiler::frameMarkNamed(kRenderFrameName);
     }
 
     void Application::waitForFrameBudget(Clock::time_point frameStart) const
@@ -99,6 +163,8 @@ namespace arc
         if (remaining <= Clock::duration::zero())
             return;
 
+        ARC_PROFILE_SCOPE("Frame limiter");
+
         // A plain OS sleep can overshoot by several milliseconds (Windows timer granularity).
         // SDL_DelayPrecise sleeps for most of the interval and spins for the remainder.
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count();
@@ -107,6 +173,15 @@ namespace arc
 
     bool Application::init()
     {
+        profiler::setMainThread();
+        m_profilerLogSink = log::addSink([](const log::Record& record) { profiler::message(record.level, record.message); });
+
+        // Before the modules, which may run parallel work while they initialise (asset imports).
+        // Workers call SDL (file system queries), which keeps an error buffer per thread.
+        m_jobs = std::make_unique<JobSystem>(m_desc.workerThreads, [] { SDL_CleanupTLS(); });
+        setActiveJobSystem(m_jobs.get());
+        ARC_LOG_INFO("Job system: {} worker threads", m_jobs->workerCount());
+
         const int sdlVersion = SDL_GetVersion();
         ARC_LOG_INFO("Arclight starting (SDL {}.{}.{})", SDL_VERSIONNUM_MAJOR(sdlVersion),
                      SDL_VERSIONNUM_MINOR(sdlVersion), SDL_VERSIONNUM_MICRO(sdlVersion));
@@ -126,7 +201,7 @@ namespace arc
             return false;
 
         m_renderer = std::make_unique<Renderer>();
-        if (!m_renderer->init(*m_window, m_desc.device, m_desc.vsync))
+        if (!m_renderer->init(*m_window, m_desc.device, m_desc.vsync, m_desc.renderThread))
             return false;
 
         for (auto& module : m_modules)
@@ -146,7 +221,14 @@ namespace arc
 
     void Application::shutdown()
     {
-        // Modules may own GPU resources that in-flight frames still reference.
+        if (m_profilerLogSink != 0)
+        {
+            log::removeSink(m_profilerLogSink);
+            m_profilerLogSink = 0;
+        }
+
+        // Modules may own GPU resources that in-flight frames still reference, and the render thread
+        // may still be recording one.
         if (m_renderer)
             m_renderer->waitIdle();
 
@@ -163,6 +245,11 @@ namespace arc
         // The swapchain references the window, so the renderer goes first.
         m_renderer.reset();
 
+        // Every module has shut down, so nothing queues jobs any more; the destructor runs what is left.
+        if (m_jobs && activeJobSystem() == m_jobs.get())
+            setActiveJobSystem(nullptr);
+        m_jobs.reset();
+
         if (!m_platformInitialized)
             return;
 
@@ -173,6 +260,7 @@ namespace arc
         SDL_Quit();
         m_platformInitialized = false;
     }
+
 
     void Application::mountDefaultFolders()
     {

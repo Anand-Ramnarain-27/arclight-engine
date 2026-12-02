@@ -4,6 +4,8 @@
 #include "Core/Log.h"
 #include "Assets/AssetModule.h"
 #include "Assets/ResourceManager.h"
+#include "Core/JobSystem.h"
+#include "Core/Profiler.h"
 #include "Platform/FileSystem.h"
 #include "Scene/SceneSerializer.h"
 #include "Renderer/Model.h"
@@ -12,7 +14,9 @@
 #include "Scene/MeshComponent.h"
 #include "Scene/ModelInstantiation.h"
 
+#include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace arc
 {
@@ -35,7 +39,8 @@ namespace arc
     {
         // The Application waits for the GPU before shutting modules down, and the device must
         // still exist when the models' buffers and textures are released.
-        m_renderList.clear();
+        m_next = {};
+        m_frame = {};
         m_scene = std::make_unique<Scene>();
         m_skybox.shutdown();
         m_meshRenderer.shutdown();
@@ -43,6 +48,14 @@ namespace arc
 
     void SceneModule::update(const FrameTime& time)
     {
+        ARC_PROFILE_SCOPE("Scene update");
+        // Only in frames where a load finished: components still loading wait on one of those.
+        const ResourceManager& resources = m_assets.resources();
+        if (resources.finishedLoads() != m_seenFinishedLoads)
+        {
+            m_seenFinishedLoads = resources.finishedLoads();
+            m_loadingMeshes = updateModelLoads(*m_scene);
+        }
         m_scene->update(time);
     }
 
@@ -87,7 +100,7 @@ namespace arc
         return index;
     }
 
-    void SceneModule::addMeshes(const GameObject& object, const Frustum* frustum, const LodPolicy& lods)
+    void SceneModule::addMeshes(const GameObject& object, const Frustum* frustum, const LodPolicy& lods, CullBatch& batch)
     {
         const Mat4& world = object.transform().worldMatrix();
         for (const std::unique_ptr<Component>& component : object.components())
@@ -99,18 +112,22 @@ namespace arc
                 continue;
             if (frustum)
             {
-                ++m_cullingStats.meshesTested;
+                ++batch.meshesTested;
                 if (frustum->classify(Obb::fromAabb(mesh.localBounds(), world)) == Containment::Outside)
                 {
-                    ++m_cullingStats.meshesCulled;
+                    ++batch.meshesCulled;
                     continue;
                 }
             }
-            m_renderList.addMesh(*mesh.model(), mesh.meshIndex(), world, lods, mesh.materialStyles());
+            batch.list.addMesh(*mesh.model(), mesh.meshIndex(), world, lods, mesh.materialStyles());
+            // Consecutive meshes are mostly of the same model; duplicates left are removed after the join.
+            if (batch.models.empty() || batch.models.back() != mesh.model())
+                batch.models.push_back(mesh.model());
+            mesh.collectToonRamps(batch.ramps);
         }
     }
 
-    void SceneModule::cullAndCollect(const Frustum& frustum, const LodPolicy& lods)
+    void SceneModule::cullAndCollect(const Frustum& frustum, const LodPolicy& lods, FrameData& frame)
     {
         m_cullNodes.clear();
         for (const GameObject* root : m_scene->roots())
@@ -124,6 +141,7 @@ namespace arc
             m_cullingStats.meshes += m_cullNodes[j].subtreeMeshes;
 
         // The nodes are in depth-first order, so a subtree is the run of nodes up to subtreeEnd.
+        m_drawCandidates.clear();
         uint32_t i = 0;
         while (i < m_cullNodes.size())
         {
@@ -142,18 +160,50 @@ namespace arc
             else if (containment == Containment::Inside)
             {
                 for (uint32_t j = i; j < node.subtreeEnd; ++j)
-                    addMeshes(*m_cullNodes[j].object, nullptr, lods);
+                    if (m_cullNodes[j].subtreeMeshes > 0)
+                        m_drawCandidates.push_back({m_cullNodes[j].object, false});
                 i = node.subtreeEnd;
             }
             else
             {
-                addMeshes(*node.object, &frustum, lods);
+                if (node.subtreeMeshes > 0)
+                    m_drawCandidates.push_back({node.object, true});
                 ++i;
             }
         }
+
+        // The mesh tests, level-of-detail choices and render items, in parallel. buildCullNode() read
+        // every object's world matrix above, so the transforms' caches are clean and the jobs only read.
+        constexpr uint32_t kBatchSize = 64;
+        const auto candidates = static_cast<uint32_t>(m_drawCandidates.size());
+        m_cullBatches.resize((candidates + kBatchSize - 1) / kBatchSize);
+        parallelFor(candidates, kBatchSize, [&](uint32_t first, uint32_t end) {
+            CullBatch& batch = m_cullBatches[first / kBatchSize];
+            batch.list.clear();
+            batch.models.clear();
+            batch.ramps.clear();
+            batch.meshesTested = 0;
+            batch.meshesCulled = 0;
+            for (uint32_t c = first; c < end; ++c)
+                addMeshes(*m_drawCandidates[c].object, m_drawCandidates[c].test ? &frustum : nullptr, lods, batch);
+        });
+        for (CullBatch& batch : m_cullBatches)
+        {
+            frame.renderList.append(batch.list);
+            std::move(batch.models.begin(), batch.models.end(), std::back_inserter(frame.models));
+            std::move(batch.ramps.begin(), batch.ramps.end(), std::back_inserter(frame.ramps));
+            m_cullingStats.meshesTested += batch.meshesTested;
+            m_cullingStats.meshesCulled += batch.meshesCulled;
+        }
+        const auto byAddress = [](const auto& a, const auto& b) { return a.get() < b.get(); };
+        const auto sameAddress = [](const auto& a, const auto& b) { return a.get() == b.get(); };
+        std::sort(frame.models.begin(), frame.models.end(), byAddress);
+        frame.models.erase(std::unique(frame.models.begin(), frame.models.end(), sameAddress), frame.models.end());
+        std::sort(frame.ramps.begin(), frame.ramps.end(), byAddress);
+        frame.ramps.erase(std::unique(frame.ramps.begin(), frame.ramps.end(), sameAddress), frame.ramps.end());
     }
 
-    void SceneModule::render()
+    void SceneModule::extract()
     {
         Renderer& renderer = app().renderer();
         const Camera& camera = renderer.sceneCamera();
@@ -173,29 +223,61 @@ namespace arc
             .forcedLevel = forcedLod,
         };
 
-        m_renderList.clear();
-        cullAndCollect(m_cullCamera.frustum(m_cullAspect), lods);
-        m_renderList.sort(camera.position, camera.forward(), sortDraws);
+        FrameData& frame = m_next;
+        frame.renderList.clear();
+        frame.models.clear();
+        frame.ramps.clear();
+        {
+            ARC_PROFILE_SCOPE("Cull and collect");
+            cullAndCollect(m_cullCamera.frustum(m_cullAspect), lods, frame);
+        }
+        frame.renderList.sort(camera.position, camera.forward(), sortDraws);
 
-        m_lights.clear();
-        m_sceneLightCount = collectLights(*m_scene, m_lights);
-        m_usedDefaultLight = m_sceneLightCount == 0 && lighting.defaultLight;
-        if (m_usedDefaultLight)
-            m_lights.push_back(defaultSunLight());
-        const EnvironmentLighting environment = m_skybox.environmentLighting();
-        m_meshRenderer.setLighting(renderer, m_lights, lighting, &environment);
+        {
+            ARC_PROFILE_SCOPE("Collect lights");
+            frame.lights.clear();
+            m_sceneLightCount = collectLights(*m_scene, frame.lights);
+            m_usedDefaultLight = m_sceneLightCount == 0 && lighting.defaultLight;
+            if (m_usedDefaultLight)
+                frame.lights.push_back(defaultSunLight());
+        }
+        frame.lighting = lighting;
+        frame.debugView = debugView;
+        frame.drawSky = m_skybox.visible;
         renderer.toneMapper().passThrough = MeshRenderer::isDataView(debugView);
+    }
 
-        m_stats = {};
-        const bool drawSky = m_skybox.visible;
-        if ((m_renderList.empty() && !drawSky) || !renderer.isFrameActive() || !renderer.beginScenePass("Scene"))
+    void SceneModule::syncRender()
+    {
+        std::swap(m_next, m_frame);
+        // m_next now holds the frame the render thread has finished with, and nothing reads it until
+        // the next extract(), so what it kept alive can go now.
+        m_next.models.clear();
+        m_next.ramps.clear();
+        m_skybox.sync();
+        m_stats = m_frameStats;
+    }
+
+    void SceneModule::render()
+    {
+        Renderer& renderer = app().renderer();
+        const FrameData& frame = m_frame;
+        {
+            ARC_PROFILE_SCOPE("Upload lights");
+            const EnvironmentLighting environment = m_skybox.environmentLighting();
+            m_meshRenderer.setLighting(renderer, frame.lights, frame.lighting, &environment);
+        }
+
+        m_frameStats = {};
+        if ((frame.renderList.empty() && !frame.drawSky) || !renderer.beginScenePass("Scene"))
             return;
-        const RenderStats opaque = m_meshRenderer.draw(renderer, m_renderList, MeshRenderer::Queue::Opaque, debugView) +
-                                   m_meshRenderer.drawOutlines(renderer, m_renderList);
+        const RenderList& list = frame.renderList;
+        const RenderStats opaque = m_meshRenderer.draw(renderer, list, MeshRenderer::Queue::Opaque, frame.debugView) +
+                                   m_meshRenderer.drawOutlines(renderer, list);
         m_skybox.draw(renderer);
-        const RenderStats blended = m_meshRenderer.draw(renderer, m_renderList, MeshRenderer::Queue::Blended, debugView);
+        const RenderStats blended = m_meshRenderer.draw(renderer, list, MeshRenderer::Queue::Blended, frame.debugView);
         renderer.endScenePass();
-        m_stats = opaque + blended;
+        m_frameStats = opaque + blended;
     }
 
     std::shared_ptr<const Model> SceneModule::loadModel(const std::string& path)
@@ -212,6 +294,11 @@ namespace arc
     {
         const std::shared_ptr<const Model> model = loadModel(path);
         return model ? &instantiateModel(*m_scene, model, parent) : nullptr;
+    }
+
+    std::shared_ptr<const ModelRequest> SceneModule::requestModel(const std::string& path)
+    {
+        return m_assets.resources().requestModel(path);
     }
 
     std::vector<std::shared_ptr<const Model>> SceneModule::loadedModels() const
@@ -253,6 +340,7 @@ namespace arc
         std::string error;
         SceneLoadOptions options;
         options.context.resources = &m_assets.resources();
+        options.context.loadModelsInBackground = true;
         // Clearing the old scene would release models the new one uses too, only to load them again.
         const std::vector<std::shared_ptr<const Model>> keepLoaded = loadedModels();
         if (!readScene(*m_scene, *text, options, &error))
@@ -261,7 +349,9 @@ namespace arc
             return false;
         }
         m_scenePath = path;
-        ARC_LOG_INFO("Opened '{}': {} objects in {:.1f} ms", path, m_scene->objectCount(), timer.elapsedMs());
+        m_loadingMeshes = updateModelLoads(*m_scene);
+        ARC_LOG_INFO("Opened '{}': {} objects in {:.1f} ms, {} meshes still loading", path, m_scene->objectCount(),
+                     timer.elapsedMs(), m_loadingMeshes);
         return true;
     }
 
@@ -286,6 +376,7 @@ namespace arc
     {
         SceneLoadOptions options;
         options.context.resources = &m_assets.resources();
+        options.context.loadModelsInBackground = true;
         std::string error;
         const std::vector<std::shared_ptr<const Model>> keepLoaded = loadedModels();
         if (!readScene(*m_scene, snapshot, options, &error))
@@ -293,6 +384,7 @@ namespace arc
             ARC_LOG_ERROR("Cannot restore the scene: {}", error);
             return false;
         }
+        m_loadingMeshes = updateModelLoads(*m_scene);
         return true;
     }
 
@@ -317,10 +409,12 @@ namespace arc
         }
         SceneLoadOptions options;
         options.context.resources = &m_assets.resources();
+        options.context.loadModelsInBackground = true;
         std::string error;
         GameObject* root = arc::instantiatePrefab(*m_scene, *text, parent, options, &error);
         if (!root)
             ARC_LOG_ERROR("Cannot place the prefab '{}': {}", path, error);
+        m_loadingMeshes = updateModelLoads(*m_scene);
         return root;
     }
 }

@@ -15,6 +15,7 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,6 +42,8 @@ namespace arc::rhi::d3d12
     ///   transient   One region per frame slot plus one for immediate submissions. Descriptors are
     ///               allocated linearly in contiguous runs and the whole region is reset at once.
     ///               For the descriptor tables a command list builds while it records.
+    /// The persistent part may be used from any thread, as resources are created and destroyed on
+    /// any; each transient region by one thread at a time.
     class D3D12DescriptorHeap
     {
     public:
@@ -74,7 +77,7 @@ namespace arc::rhi::d3d12
         [[nodiscard]] D3D12Descriptor allocateTransient(uint32_t region, uint32_t count);
 
         [[nodiscard]] ID3D12DescriptorHeap* native() const { return m_heap.Get(); }
-        [[nodiscard]] uint32_t persistentInUse() const { return m_persistentSlots.aliveCount(); }
+        [[nodiscard]] uint32_t persistentInUse() const;
 
     private:
         [[nodiscard]] D3D12Descriptor at(uint32_t index) const;
@@ -85,7 +88,8 @@ namespace arc::rhi::d3d12
         uint32_t m_stride = 0;
         uint32_t m_persistentCount = 0;
         uint32_t m_transientCountPerRegion = 0;
-        HandleAllocator<D3D12Descriptor> m_persistentSlots{0};
+        mutable std::mutex m_persistentMutex;
+        HandleAllocator<D3D12Descriptor> m_persistentSlots{0};   // Guarded by m_persistentMutex.
         std::vector<uint32_t> m_transientUsed;   // Per region.
         std::string m_name;
     };
@@ -120,12 +124,22 @@ namespace arc::rhi::d3d12
         /// Zero if the texture cannot be a depth target.
         D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
 
+        /// Takes ownership of one unordered-access view per mip level, for Storage textures.
+        void setUavs(std::vector<D3D12Descriptor> uavs) { m_uavDescriptors = std::move(uavs); }
+
+        /// The unordered-access view of one mip level. Zero unless the texture has Storage usage.
+        [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE uavFor(uint32_t mipLevel) const
+        {
+            return mipLevel < m_uavDescriptors.size() ? m_uavDescriptors[mipLevel].cpu : D3D12_CPU_DESCRIPTOR_HANDLE{};
+        }
+
     private:
         ComPtr<ID3D12Resource> m_resource;
         D3D12Device* m_device = nullptr;   // Null for backbuffers, whose views the swapchain owns.
         D3D12Descriptor m_srvDescriptor;
         std::vector<D3D12Descriptor> m_rtvDescriptors;
         D3D12Descriptor m_dsvDescriptor;
+        std::vector<D3D12Descriptor> m_uavDescriptors;
     };
 
     class D3D12Sampler final : public Sampler
@@ -165,10 +179,18 @@ namespace arc::rhi::d3d12
         /// table at draw time like a texture's. Zero unless the buffer has Structured usage.
         [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE srv() const { return m_srvDescriptor.cpu; }
 
+        /// Takes ownership of a RWStructuredBuffer view, for Storage buffers.
+        void setUav(const D3D12Descriptor& uav) { m_uavDescriptor = uav; }
+
+        /// In the device's CPU-only SRV heap, copied into the storage table at dispatch time. Zero
+        /// unless the buffer has Storage usage.
+        [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE uav() const { return m_uavDescriptor.cpu; }
+
     private:
         D3D12Device& m_device;
         ComPtr<ID3D12Resource> m_resource;
         D3D12Descriptor m_srvDescriptor;
+        D3D12Descriptor m_uavDescriptor;
     };
 
     [[nodiscard]] D3D12_RESOURCE_STATES toD3D12State(ResourceState state);
@@ -178,7 +200,8 @@ namespace arc::rhi::d3d12
     {
         kRootTextureTable = 0,   // SRV table, t0 .. t(kMaxTextureSlots - 1): textures and structured buffers.
         kRootSamplerTable = 1,   // Sampler table, s0 .. s(kMaxSamplerSlots - 1).
-        kRootFirstConstants = 2, // Root CBVs b0 .. b(kMaxConstantSlots - 1), one parameter each.
+        kRootStorageTable = 2,   // UAV table, u0 .. u(kMaxStorageSlots - 1). Set by compute passes only.
+        kRootFirstConstants = 3, // Root CBVs b0 .. b(kMaxConstantSlots - 1), one parameter each.
         kRootParameterCount = kRootFirstConstants + kMaxConstantSlots,
     };
 
@@ -221,20 +244,53 @@ namespace arc::rhi::d3d12
         ID3D12RootSignature* m_rootSignature = nullptr;
     };
 
+    class D3D12ComputePipeline final : public ComputePipeline
+    {
+    public:
+        D3D12ComputePipeline(D3D12Device& device, const ComputePipelineDesc& desc, ComPtr<ID3D12PipelineState> state,
+                             ID3D12RootSignature* rootSignature)
+            : ComputePipeline(desc)
+            , m_device(device)
+            , m_state(std::move(state))
+            , m_rootSignature(rootSignature)
+        {
+        }
+        ~D3D12ComputePipeline() override;
+
+        [[nodiscard]] ID3D12PipelineState* state() const { return m_state.Get(); }
+        /// Owned by the device; the same root signature as the graphics pipelines.
+        [[nodiscard]] ID3D12RootSignature* rootSignature() const { return m_rootSignature; }
+
+    private:
+        D3D12Device& m_device;
+        ComPtr<ID3D12PipelineState> m_state;
+        ID3D12RootSignature* m_rootSignature = nullptr;
+    };
+
     class D3D12CommandList final : public CommandList
     {
     public:
         [[nodiscard]] bool init(D3D12Device& device, ID3D12CommandAllocator* allocator, std::string_view name);
 
         /// The allocator must not be in use by the GPU. Descriptor tables are built in the given
-        /// transient region of the device's shader-visible heaps, which must have been reset.
-        void begin(ID3D12CommandAllocator* allocator, uint32_t transientRegion);
+        /// transient region of the device's shader-visible heaps, which must have been reset. With
+        /// `timing`, each render pass writes its start and end timestamps into `timestampHeap` from
+        /// `firstTimestamp` on.
+        void begin(ID3D12CommandAllocator* allocator, uint32_t transientRegion, GpuTimingRecorder* timing = nullptr,
+                   ID3D12QueryHeap* timestampHeap = nullptr, uint32_t firstTimestamp = 0);
         [[nodiscard]] bool close();
         void release() { m_list.Reset(); }
 
         void beginRenderPass(const RenderPassDesc& desc) override;
         void endRenderPass() override;
+        void beginComputePass(const ComputePassDesc& desc) override;
+        void endComputePass() override;
         void setPipeline(Pipeline& pipeline) override;
+        void setComputePipeline(ComputePipeline& pipeline) override;
+        void setStorageBuffer(uint32_t slot, Buffer& buffer) override;
+        void setStorageTexture(uint32_t slot, Texture& texture, uint32_t mipLevel) override;
+        void dispatch(uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ) override;
+        void storageBarrier() override;
         void setVertexBuffer(Buffer& buffer, uint64_t offset) override;
         void setIndexBuffer(Buffer& buffer, IndexFormat format, uint64_t offset) override;
         void setTexture(uint32_t slot, Texture& texture) override;
@@ -264,25 +320,39 @@ namespace arc::rhi::d3d12
 
     private:
         void resetBindings();
+        [[nodiscard]] bool inPass() const { return m_inRenderPass || m_inComputePass; }
+        void beginTimedPass(std::string_view name);
+        void endTimedPass();
 
         /// Copies the bound descriptors into fresh shader-visible tables if any binding changed
-        /// since the last draw. Returns false if the transient heap region is full.
-        [[nodiscard]] bool flushBindings();
+        /// since the last draw or dispatch, and sets them on the graphics or the compute root
+        /// signature. Returns false if the transient heap region is full.
+        [[nodiscard]] bool flushBindings(bool compute);
 
         ComPtr<ID3D12GraphicsCommandList> m_list;
         D3D12Device* m_device = nullptr;
         D3D12Pipeline* m_pipeline = nullptr;
         ID3D12RootSignature* m_rootSignature = nullptr;   // As last set on the native list.
+        D3D12ComputePipeline* m_computePipeline = nullptr;
+        ID3D12RootSignature* m_computeRootSignature = nullptr;   // Compute has a root signature of its own.
         uint32_t m_transientRegion = 0;
         std::array<D3D12_CPU_DESCRIPTOR_HANDLE, kMaxTextureSlots> m_textures{};   // Texture or buffer SRVs.
         std::array<D3D12_CPU_DESCRIPTOR_HANDLE, kMaxSamplerSlots> m_samplers{};
+        std::array<D3D12_CPU_DESCRIPTOR_HANDLE, kMaxStorageSlots> m_storage{};
         std::array<D3D12_GPU_VIRTUAL_ADDRESS, kMaxConstantSlots> m_constants{};
         bool m_texturesDirty = true;
         bool m_samplersDirty = true;
+        bool m_storageDirty = true;
         uint32_t m_constantsDirty = 0;   // Bit per slot.
         bool m_inRenderPass = false;
+        bool m_inComputePass = false;
         bool m_passHasDebugGroup = false;
         int m_debugDepth = 0;
+
+        GpuTimingRecorder* m_timing = nullptr;
+        ID3D12QueryHeap* m_timestampHeap = nullptr;
+        uint32_t m_firstTimestamp = 0;
+        uint32_t m_timedPass = GpuTimingRecorder::kNoPass;
     };
 
     class D3D12Swapchain final : public Swapchain
@@ -334,7 +404,7 @@ namespace arc::rhi::d3d12
         [[nodiscard]] ShaderFormat shaderFormat() const override { return ShaderFormat::DXIL; }
         [[nodiscard]] std::unique_ptr<Shader> createShader(const ShaderDesc& desc) override;
         [[nodiscard]] std::unique_ptr<Pipeline> createPipeline(const PipelineDesc& desc) override;
-        void submitImmediate(const std::function<void(CommandList&)>& record) override;
+        [[nodiscard]] std::unique_ptr<ComputePipeline> createComputePipeline(const ComputePipelineDesc& desc) override;
         [[nodiscard]] std::unique_ptr<Swapchain> createSwapchain(Window& window, const SwapchainDesc& desc) override;
         [[nodiscard]] CommandList& beginFrame(Swapchain& swapchain) override;
         void endFrame(Swapchain& swapchain) override;
@@ -366,6 +436,8 @@ namespace arc::rhi::d3d12
         /// Stand-ins copied into the slots a pass has not bound: a null SRV, which reads as zero,
         /// and a point/clamp sampler.
         [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE nullSrv() const { return m_nullSrv.cpu; }
+        /// A null unordered-access view for the storage slots a compute pass has not bound.
+        [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE nullUav() const { return m_nullUav.cpu; }
         [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE defaultSampler() const { return m_defaultSampler.cpu; }
 
         /// Per-frame memory for setConstants().
@@ -375,13 +447,11 @@ namespace arc::rhi::d3d12
         void reportDeviceRemoved() const;
 
     protected:
+        void submitImmediateImpl(const std::function<void(CommandList&)>& record) override;
         [[nodiscard]] std::unique_ptr<Buffer> createBufferImpl(const BufferDesc& desc) override;
         [[nodiscard]] std::unique_ptr<Texture> createTextureImpl(const TextureDesc& desc) override;
         [[nodiscard]] std::unique_ptr<Sampler> createSamplerImpl(const SamplerDesc& desc) override;
-        [[nodiscard]] uint32_t awaitingReleaseCount() const override
-        {
-            return static_cast<uint32_t>(m_deferredRelease.size());
-        }
+        [[nodiscard]] uint32_t awaitingReleaseCount() const override;
 
     private:
         struct FrameContext
@@ -398,23 +468,40 @@ namespace arc::rhi::d3d12
         [[nodiscard]] bool createRootSignature();
         [[nodiscard]] bool selectAdapter();
         void configureInfoQueue();
+        /// Leaves GPU timing unsupported, rather than failing, if the queue cannot report timestamps.
+        void createTimestampQueries();
+        /// Reads the timestamps of the frame that last used the current slot into the GPU timing recorder.
+        void resolveTimestamps();
+        [[nodiscard]] int64_t gpuClockNs() const;
         [[nodiscard]] uint64_t signal();
         void waitForFence(uint64_t value);
+        /// Destroys the retired objects the GPU has finished with.
+        void releaseCompleted();
 
         ComPtr<IDXGIFactory6> m_factory;
         ComPtr<IDXGIAdapter4> m_adapter;
         ComPtr<ID3D12Device> m_device;
         ComPtr<ID3D12CommandQueue> m_queue;
         ComPtr<ID3D12Fence> m_fence;
-        HANDLE m_fenceEvent = nullptr;
         uint64_t m_lastSignalledValue = 0;
 
-        // Fence values tag each retired object; see DeferredReleaseQueue.
+        // Fence values tag each retired object; see DeferredReleaseQueue. Resources are destroyed on
+        // any thread and frames recorded on one, so m_lifetimeMutex guards the queue, m_frameOpen and
+        // m_lastSignalledValue.
+        mutable std::mutex m_lifetimeMutex;
         DeferredReleaseQueue<ComPtr<ID3D12Pageable>> m_deferredRelease;
         bool m_frameOpen = false;   // Between beginFrame() and endFrame().
 
         std::array<FrameContext, kMaxFramesInFlight> m_frames;
         D3D12CommandList m_commandList;
+
+        // GpuTimingRecorder::kTimestampsPerFrame timestamps per frame slot, resolved at the end of each
+        // frame into the slot's part of the readback buffer.
+        ComPtr<ID3D12QueryHeap> m_timestampHeap;
+        std::unique_ptr<Buffer> m_timestampReadback;
+        uint64_t m_timestampFrequency = 0;   // Ticks per second.
+        std::array<uint32_t, kMaxFramesInFlight> m_timedPasses{};
+        std::vector<int64_t> m_timestampsNs;
 
         // Shared by every pipeline; see RootParameter. One layout for all shaders keeps the RHI's
         // slot model identical to Metal's, where every stage has fixed texture and sampler slots.
@@ -427,6 +514,7 @@ namespace arc::rhi::d3d12
         D3D12DescriptorHeap m_shaderVisibleSrvHeap;
         D3D12DescriptorHeap m_shaderVisibleSamplerHeap;
         D3D12Descriptor m_nullSrv;
+        D3D12Descriptor m_nullUav;
         D3D12Descriptor m_defaultSampler;
         std::unique_ptr<UploadRing> m_uploadRing;
 
