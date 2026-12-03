@@ -11,7 +11,7 @@ Status: **Done** (released or merged and working on both platforms), **In progre
 | [Meshes, textures, camera and viewport](#meshes-textures-camera-and-viewport) | 0.3.0 | Done |
 | [Engine architecture](#engine-architecture) | 0.4.0 | Done |
 | [Lighting and PBR](#lighting-and-pbr) | 0.5.0 | Done |
-| [Compute, threading and profiling](#compute-threading-and-profiling) | | In progress |
+| [Compute, threading and profiling](#compute-threading-and-profiling) | 0.6.0 | Done |
 | [Advanced rendering](#advanced-rendering) | | Planned |
 | [Visual effects](#visual-effects) | | Planned |
 | [Animation](#animation) | | Planned |
@@ -77,7 +77,7 @@ Stylized rendering is a second material model alongside PBR, chosen per material
 
 ## Compute, threading and profiling
 
-**In progress.** Profiling comes first, so the work after it can be measured.
+**Done (0.6.0).** Profiling came first, so the work after it could be measured.
 
 - Profiling: Tracy zones, frame marks, plots and log messages; GPU timestamps for every render pass on both backends, also sent to Tracy; an in-editor Profiler panel.
 - Compute shaders and storage (unordered-access) resources on both backends, with auto exposure from a luminance histogram as the first user.

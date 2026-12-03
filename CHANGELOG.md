@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-03
+
 Phase 5: compute, threading and profiling.
 
 ### Added
@@ -382,7 +384,8 @@ Phase 0: Foundations. No GPU rendering yet.
 - Release packaging: the Release editor build has no console window on Windows, and `cmake --workflow --preset <platform>-release` configures, builds, tests and zips it.
 - GitHub Actions workflow that builds the Windows and macOS zips and drafts a GitHub release when a `v*` tag is pushed.
 
-[Unreleased]: https://github.com/Anand-Ramnarain-27/arclight-engine/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Anand-Ramnarain-27/arclight-engine/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Anand-Ramnarain-27/arclight-engine/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Anand-Ramnarain-27/arclight-engine/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Anand-Ramnarain-27/arclight-engine/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Anand-Ramnarain-27/arclight-engine/compare/v0.2.0...v0.3.0
